@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: macos-arm64, os: macos-15 }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Format and clippy
+        if: matrix.name == 'linux-x86_64'
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features scalar -- -D warnings
+          cargo clippy --all-targets --no-default-features --features libm -- -D warnings
+      - name: Test (default SIMD + std)
+        run: cargo test --release
+      - name: Test (scalar)
+        run: cargo test --release --features scalar
+      - name: Test (no_std + libm)
+        run: cargo test --release --no-default-features --features libm
+
+  no-std:
+    name: no-std (thumbv7em-none-eabihf)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add thumbv7em-none-eabihf
+      - name: Build no_std
+        run: cargo build --release --no-default-features --features libm --target thumbv7em-none-eabihf

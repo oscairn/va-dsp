@@ -1,0 +1,26 @@
+[package]
+name = "va-dsp"
+description = "Reusable no_std analog synthesizer DSP primitives: SIMD math, band-limited oscillators, SVF & 24 dB ladder filters, envelopes, LFOs, waveshaper, saturator, and tuning helpers"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+rust-version = "1.95"
+repository = "https://github.com/oscairn/va-dsp"
+
+[features]
+default = ["std"]
+# Use std math functions (main-thread table building and setup). Without it, enable `libm`.
+std = []
+libm = ["dep:libm"]
+# Force the 1-voice-per-lane scalar SIMD backend even on aarch64 / x86_64.
+scalar = []
+
+[dependencies]
+libm = { version = "0.2", optional = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+needless_range_loop = "allow"
+excessive_precision = "allow"

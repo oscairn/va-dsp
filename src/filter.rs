@@ -8,6 +8,10 @@ use crate::saturator::tanh_approx;
 use crate::simd::{all, asinhv, asinv, fma, lane0, lt, nlog1m, omexp, sel, sinhv, sinv, splat, vmax, vmin, vsqrt, V};
 use core::f32::consts::{FRAC_PI_2, PI, SQRT_2};
 
+/// Lowest sample rate the scalar filters run at (Hz); lower and NaN rates count as this one.
+/// Keeps every minimum cutoff below its Nyquist limit.
+const MIN_SR: f32 = 25.0;
+
 /// Section part tag for the 2-stage SVF / 1-pole cascade.
 pub type Part = u8;
 pub const NONE: Part = 0;
@@ -151,7 +155,9 @@ impl SvfFilter {
     /// (0 = Butterworth `Q = 0.707`, 1 = near self-oscillation).
     #[inline]
     pub fn tick(&mut self, x: f32, cutoff_hz: f32, res: f32, sr: f32) -> SvfOut {
-        let fc = cutoff_hz.clamp(5.0, 0.49 * sr);
+        let sr = sr.max(MIN_SR);
+        // Unlike `clamp`, `max` then `min` turns a NaN cutoff into the lower bound.
+        let fc = cutoff_hz.max(5.0).min(0.49 * sr);
         let g = crate::math::F32::tan_(PI * fc / sr);
         let k = (2.0 - 1.98 * res.clamp(0.0, 1.0)).max(0.02);
         let a1 = 1.0 / (1.0 + g * (g + k));
@@ -239,9 +245,11 @@ impl LadderFilter {
     /// Processes one sample at `cutoff_hz` and `resonance` in `[0, 1.05]` (`>= 1.0` self-oscillates).
     #[inline]
     pub fn tick(&mut self, x: f32, cutoff_hz: f32, resonance: f32) -> f32 {
-        let fc = cutoff_hz.clamp(10.0, 0.45 * self.sr);
+        let sr = self.sr.max(MIN_SR);
+        // Unlike `clamp`, `max` then `min` turns a NaN cutoff into the lower bound.
+        let fc = cutoff_hz.max(10.0).min(0.45 * sr);
         // Bilinear pre-warped integrator gain g = tan(pi * fc / sr), clamped for high-cutoff stability.
-        let g = crate::math::F32::tan_(PI * fc / self.sr).min(4.0);
+        let g = crate::math::F32::tan_(PI * fc / sr).min(4.0);
         let g1 = g / (1.0 + g);
         let g2 = g1 * g1;
         let g3 = g2 * g1;
@@ -342,5 +350,34 @@ mod tests {
         assert!((last.lp - 0.5).abs() < 1e-3);
         assert!(last.hp.abs() < 1e-3);
         assert!(last.bp.abs() < 1e-3);
+    }
+
+    #[test]
+    fn filters_survive_bad_rates_and_cutoffs() {
+        for sr in [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            -48_000.0,
+            0.0,
+            1.0,
+            10.0,
+            22.0,
+            23.0,
+            48_000.0,
+        ] {
+            for cutoff in [f32::NAN, f32::NEG_INFINITY, 0.0, 1000.0, f32::INFINITY] {
+                let mut svf = SvfFilter::new();
+                let mut ladder = LadderFilter::new(48_000.0);
+                ladder.set_sample_rate(sr);
+                for i in 0..1000 {
+                    let x = if i & 1 == 0 { 0.5 } else { -0.5 };
+                    let s = svf.tick(x, cutoff, 0.5, sr);
+                    let l = ladder.tick(x, cutoff, 0.5);
+                    for y in [s.lp, s.bp, s.hp, l] {
+                        assert!(y.abs() < 10.0, "sr={sr} cutoff={cutoff}: {y}");
+                    }
+                }
+            }
+        }
     }
 }

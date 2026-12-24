@@ -212,6 +212,17 @@ pub fn wrap_neg(p: V) -> V {
     p + and0(lt(p, splat(0.0)), splat(1.0))
 }
 
+/// Wraps a scalar phase to `[0, 1]`; a phase with no usable fraction (NaN, infinite, huge) becomes 0.
+#[inline(always)]
+fn wrap_scalar(p: f32) -> f32 {
+    let p = p - crate::simd::lane0(vfloor(splat(p)));
+    if (0.0..=1.0).contains(&p) {
+        p
+    } else {
+        0.0
+    }
+}
+
 /// Ergonomic waveform selector for [`Oscillator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum OscWave {
@@ -235,6 +246,8 @@ pub struct Oscillator {
     wave: OscWave,
 }
 
+// Unlike `clamp`, `max` then `min` turns a NaN into the lower bound.
+#[allow(clippy::manual_clamp)]
 impl Oscillator {
     /// Creates a new band-limited oscillator for `sample_rate` Hz (ensuring the global wavetables are built).
     pub fn new(sample_rate: f32) -> Self {
@@ -263,7 +276,7 @@ impl Oscillator {
     }
 
     pub fn reset(&mut self, phase: f32) {
-        self.phase = phase - crate::simd::lane0(vfloor(splat(phase)));
+        self.phase = wrap_scalar(phase);
         self.slave_phase = 0.0;
     }
 
@@ -294,7 +307,7 @@ impl Oscillator {
     #[inline(always)]
     fn level_and_weight(&self, inc: f32) -> (usize, f32) {
         let lg = crate::simd::lane0(crate::simd::log2v(splat(inc.max(1e-7))));
-        let u = (self.tab_u - 4.0 * lg).clamp(0.0, (LEVELS - 1) as f32);
+        let u = (self.tab_u - 4.0 * lg).max(0.0).min((LEVELS - 1) as f32);
         let m = (u as usize).min(LEVELS - 2);
         let w = (u - m as f32).clamp(0.0, 1.0);
         (m, w)
@@ -318,13 +331,12 @@ impl Oscillator {
     /// and optional phase modulation `pm_cycles` (in cycles).
     #[inline]
     pub fn tick(&mut self, freq_hz: f32, pw: f32, pm_cycles: f32) -> f32 {
-        let inc = (freq_hz / self.sr).clamp(0.0, 0.45);
+        let inc = (freq_hz / self.sr).max(0.0).min(0.45);
         self.phase += inc;
         if self.phase >= 1.0 {
             self.phase -= 1.0;
         }
-        let mut p = self.phase + pm_cycles;
-        p -= crate::simd::lane0(vfloor(splat(p)));
+        let p = wrap_scalar(self.phase + pm_cycles);
         let (base, stride, pulsed) = self.table_for_wave();
         let (m, w) = if stride == 0 {
             (0, 0.0)
@@ -333,7 +345,7 @@ impl Oscillator {
         };
         let mut y = Self::sample_table(base, stride, m, w, p);
         if pulsed {
-            let mut q = p - pw.clamp(0.01, 0.99);
+            let mut q = p - pw.max(0.01).min(0.99);
             if q < 0.0 {
                 q += 1.0;
             }
@@ -346,7 +358,7 @@ impl Oscillator {
     /// sets the slave pitch ratio, and `pw` sets pulse width for `OscWave::Pulse`.
     #[inline]
     pub fn tick_sync(&mut self, master_freq_hz: f32, sync_ratio: f32, pw: f32) -> f32 {
-        let inc = (master_freq_hz / self.sr).clamp(0.0, 0.45);
+        let inc = (master_freq_hz / self.sr).max(0.0).min(0.45);
         let ratio = sync_ratio.max(1.0).min(0.45 / inc.max(1e-7));
         self.phase += inc;
         let wrapped = self.phase >= 1.0;
@@ -356,7 +368,7 @@ impl Oscillator {
         } else {
             self.slave_phase += inc * ratio;
         }
-        self.slave_phase -= crate::simd::lane0(vfloor(splat(self.slave_phase)));
+        self.slave_phase = wrap_scalar(self.slave_phase);
 
         // Anti-click smoothstep window around the master wrap.
         let edge = (4.0 * self.phase.min(1.0 - self.phase)).min(1.0);
@@ -375,7 +387,7 @@ impl Oscillator {
         };
         let mut y = Self::sample_table(base, stride, m, w, self.slave_phase);
         if pulsed {
-            let mut q = self.slave_phase - pw.clamp(0.01, 0.99);
+            let mut q = self.slave_phase - pw.max(0.01).min(0.99);
             if q < 0.0 {
                 q += 1.0;
             }
@@ -460,6 +472,35 @@ mod tests {
         for _ in 0..480 {
             let y = osc.tick_sync(110.0, 2.75, 0.5);
             assert!(y.is_finite() && y.abs() < 2.0);
+        }
+    }
+
+    #[test]
+    fn oscillator_recovers_from_non_finite_input() {
+        const BAD: [f32; 3] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for wave in [OscWave::Saw, OscWave::Pulse, OscWave::Sine] {
+            for bad in BAD {
+                let mut osc = Oscillator::new(48_000.0);
+                osc.set_wave(wave);
+                let bounded = |y: f32| assert!(y.abs() < 3.0, "{wave:?} bad={bad}: {y}");
+                bounded(osc.tick(bad, 0.5, 0.0));
+                bounded(osc.tick(440.0, bad, 0.0));
+                bounded(osc.tick(440.0, 0.5, bad));
+                bounded(osc.tick_sync(bad, 2.0, 0.5));
+                bounded(osc.tick_sync(110.0, bad, 0.5));
+                bounded(osc.tick_sync(110.0, 2.0, bad));
+                osc.reset(bad);
+                assert!((0.0..=1.0).contains(&osc.phase()));
+                // Still oscillates afterwards.
+                let peak = (0..480).fold(0.0f32, |m, _| m.max(osc.tick(440.0, 0.25, 0.0).abs()));
+                assert!(peak > 0.5 && peak < 3.0, "{wave:?} bad={bad} peak={peak}");
+            }
+            for sr in [f32::NAN, -1.0, 0.0] {
+                let mut osc = Oscillator::new(sr);
+                osc.set_wave(wave);
+                assert!(osc.tick(440.0, 0.5, 0.0).abs() < 3.0);
+                assert!(osc.tick_sync(440.0, 2.0, 0.5).abs() < 3.0);
+            }
         }
     }
 }

@@ -7,17 +7,14 @@
 use crate::math::one_pole;
 use crate::simd::{fma, lt, sel, splat, vabs, vmax, vmin, vrsqrt, V};
 
-/// Fast rational Padé (5,4) approximation to `tanh(x)` (`|err| < 5e-4` everywhere, saturates smoothly to `+-1`).
+/// Fast rational Padé (7,6) approximation to `tanh(x)` (`|err| < 5e-4` everywhere, saturates smoothly to `+-1`).
+/// NaN stays NaN, as with `tanh`.
 #[inline(always)]
 pub fn tanh_approx(x: f32) -> f32 {
-    if x <= -4.97 {
-        return -1.0;
-    }
-    if x >= 4.97 {
-        return 1.0;
-    }
+    // The rational reaches +-1 at |x| = 4.97 and would grow past it.
+    let x = x.clamp(-4.97, 4.97);
     let x2 = x * x;
-    let num = x * (135_135.0 + x2 * (17_325.0 + x2 * 378.0));
+    let num = x * (135_135.0 + x2 * (17_325.0 + x2 * (378.0 + x2)));
     let den = 135_135.0 + x2 * (62_370.0 + x2 * (3_150.0 + x2 * 28.0));
     num / den
 }
@@ -142,12 +139,27 @@ mod tests {
 
     #[test]
     fn tanh_approx_matches_tanh() {
-        for i in -30..=30 {
-            let x = i as f32 * 0.1;
+        let mut prev = -1.0;
+        for i in -20_000..=20_000 {
+            let x = i as f32 * 1e-3;
             let got = tanh_approx(x);
             let want = crate::math::F32::tanh_(x);
-            assert!((got - want).abs() < 0.015, "x={x}: got {got}, want {want}");
+            assert!((got - want).abs() < 5e-4, "x={x}: got {got}, want {want}");
+            assert!(got.abs() <= 1.0, "x={x}: {got} leaves [-1, 1]");
+            assert_eq!(got, -tanh_approx(-x), "not odd at x={x}");
+            // Allow f32 rounding noise only.
+            assert!(got >= prev - 4.0 * f32::EPSILON, "falls at x={x}: {prev} -> {got}");
+            prev = got;
         }
+    }
+
+    #[test]
+    fn tanh_approx_handles_extreme_inputs() {
+        for x in [1e10, f32::MAX, f32::INFINITY] {
+            assert!((tanh_approx(x) - 1.0).abs() < 1e-6, "x={x}");
+            assert!((tanh_approx(-x) + 1.0).abs() < 1e-6, "x=-{x}");
+        }
+        assert!(tanh_approx(f32::NAN).is_nan());
     }
 
     #[test]

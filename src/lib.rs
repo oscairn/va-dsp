@@ -5,11 +5,18 @@
 //!
 //! No plugin API, OS calls, threads, files, or heap allocation.
 #![no_std]
+#[cfg(feature = "alloc")]
+extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+#[cfg(feature = "alloc")]
+pub mod bbd;
+pub mod cp3;
+pub mod drift;
 pub mod env;
 pub mod filter;
+pub mod ladder;
 pub mod lfo;
 pub mod math;
 pub mod osc;

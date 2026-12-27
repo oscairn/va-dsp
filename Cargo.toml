@@ -10,7 +10,9 @@ repository = "https://github.com/oscairn/va-dsp"
 [features]
 default = ["std"]
 # Use std math functions (main-thread table building and setup). Without it, enable `libm`.
-std = []
+std = ["alloc"]
+# Enable heap-backed delay lines (e.g. `bbd::BbdDelay`) in `no_std` builds.
+alloc = []
 libm = ["dep:libm"]
 # Force the 1-voice-per-lane scalar SIMD backend even on aarch64 / x86_64.
 scalar = []

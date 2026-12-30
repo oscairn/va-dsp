@@ -53,19 +53,22 @@ impl AnalogLadder {
     }
 
     /// Pre-filter input drive (`1.0` = nominal, `> 1.0` = warmer transistor saturation).
+    #[allow(clippy::manual_clamp)]
     pub fn set_drive(&mut self, drive: f32) {
-        self.drive = drive.clamp(0.1, 8.0);
+        self.drive = drive.max(0.1).min(8.0);
     }
 
     /// Passband resonance gain compensation (`0.0` = classic Moog bass drop, `0.28` = Matriarch balance).
+    #[allow(clippy::manual_clamp)]
     pub fn set_compensation(&mut self, comp: f32) {
-        self.comp = comp.clamp(0.0, 1.0);
+        self.comp = comp.max(0.0).min(1.0);
     }
 
     /// Per-stage transistor thermal saturation scale (`0.25..=2.5`; higher = earlier warm compression).
+    #[allow(clippy::manual_clamp)]
     pub fn set_saturation(&mut self, stage_sat: f32, fb_sat: f32) {
-        self.stage_sat = stage_sat.clamp(0.25, 2.5);
-        self.fb_sat = fb_sat.clamp(0.25, 2.5);
+        self.stage_sat = stage_sat.max(0.25).min(2.5);
+        self.fb_sat = fb_sat.max(0.25).min(2.5);
     }
 
     pub fn reset(&mut self) {
@@ -75,8 +78,14 @@ impl AnalogLadder {
 
     /// Processes one sample at `cutoff_hz` and internal `resonance` (`>= 1.0` self-oscillates).
     #[inline]
+    #[allow(clippy::manual_clamp)]
     pub fn tick(&mut self, x: f32, cutoff_hz: f32, resonance: f32) -> f32 {
-        let sr = self.sr.max(MIN_SR);
+        let x = if x.is_finite() { x } else { 0.0 };
+        let sr = if self.sr.is_finite() {
+            self.sr.max(MIN_SR)
+        } else {
+            MIN_SR
+        };
         let fc = cutoff_hz.max(10.0).min(0.45 * sr);
         let g = F32::tan_(PI * fc / sr).min(4.0);
         let g1 = g / (1.0 + g);
@@ -85,7 +94,7 @@ impl AnalogLadder {
         let g4 = g2 * g2;
 
         // 4-pole ladder self-oscillates cleanly at k = 4.0.
-        let k = resonance.clamp(0.0, 1.15) * 4.0;
+        let k = resonance.max(0.0).min(1.15) * 4.0;
         let mut input = x * self.drive;
 
         // Subtle deterministic thermal startup noise only in the self-oscillation zone,
@@ -184,5 +193,20 @@ mod tests {
             (measured / target_hz - 1.0).abs() < 0.025,
             "measured={measured} Hz vs {target_hz} Hz"
         );
+    }
+
+    #[test]
+    fn analog_ladder_recovers_from_non_finite_inputs() {
+        let mut f = AnalogLadder::new(48_000.0);
+        f.set_drive(f32::NAN);
+        f.set_compensation(f32::NAN);
+        f.set_saturation(f32::NAN, f32::NAN);
+        assert!(f.tick(f32::NAN, f32::NAN, f32::NAN).is_finite());
+        f.set_sample_rate(f32::INFINITY);
+        assert!(f.tick(0.5, f32::INFINITY, 0.5).is_finite());
+        f.set_sample_rate(48_000.0);
+        for _ in 0..128 {
+            assert!(f.tick(0.3, 1_000.0, 0.6).is_finite());
+        }
     }
 }

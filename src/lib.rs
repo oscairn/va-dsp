@@ -10,10 +10,10 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(feature = "alloc")]
 pub mod bbd;
 pub mod cp3;
 pub mod drift;
+pub mod ensemble;
 pub mod env;
 pub mod filter;
 pub mod ladder;

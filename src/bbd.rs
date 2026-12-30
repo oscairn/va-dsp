@@ -7,11 +7,16 @@
 //! naturally darken as the BBD clock rate drops), feedback HPF mud control, compander asymmetric
 //! soft saturation, and dual-rate organic analog clock wobble/jitter.
 
+#[cfg(feature = "alloc")]
 use crate::filter::OnePole;
+#[cfg(feature = "alloc")]
 use crate::lfo::{Lfo, LfoWave};
+#[cfg(feature = "alloc")]
 use crate::math::one_pole;
 use crate::saturator::tanh_approx;
+#[cfg(feature = "alloc")]
 use alloc::boxed::Box;
+#[cfg(feature = "alloc")]
 use alloc::vec;
 use core::f32::consts::TAU;
 
@@ -70,6 +75,7 @@ impl BbdParams {
 }
 
 /// Delay line length per channel: the power of two that holds the longest delay and its wobble at `sr`.
+#[cfg(feature = "alloc")]
 fn buf_len(sr: f32, params: &BbdParams) -> usize {
     let mod_max = if params.mod_depth_ms > 0.0 {
         params.mod_depth_ms + params.jitter_depth_ms
@@ -81,20 +87,33 @@ fn buf_len(sr: f32, params: &BbdParams) -> usize {
 
 /// Fast monotonic 1-pole LP coefficient `x / (1 + x)` where `x = 2*pi*fc/sr` (zero `exp` per sample).
 #[inline(always)]
-fn fast_lp_k(fc_hz: f32, inv_sr: f32) -> f32 {
+pub(crate) fn fast_lp_k(fc_hz: f32, inv_sr: f32) -> f32 {
     let x = TAU * fc_hz * inv_sr;
     x / (1.0 + x)
 }
 
 /// Asymmetric BBD compander soft saturation (zero at `0.0`, smooth warm compression with subtle even harmonics).
 #[inline(always)]
-fn compander_sat(x: f32, sat: f32, inv_sat: f32, asym: f32) -> f32 {
+pub(crate) fn compander_sat(x: f32, sat: f32, inv_sat: f32, asym: f32) -> f32 {
     let u = x * sat;
     let shaped = tanh_approx(u + asym * u * u / (1.0 + u.abs()));
     shaped * inv_sat
 }
 
+/// Linear-interpolated read from a power-of-two ring buffer.
+#[inline(always)]
+pub(crate) fn read_interp(buf: &[f32], write_idx: usize, delay_samples: f32) -> f32 {
+    let d = delay_samples.clamp(1.0, (buf.len() - 2) as f32);
+    let d_int = d as usize;
+    let frac = d - d_int as f32;
+    let mask = buf.len() - 1;
+    let i0 = write_idx.wrapping_sub(d_int) & mask;
+    let i1 = i0.wrapping_sub(1) & mask;
+    buf[i0] + frac * (buf[i1] - buf[i0])
+}
+
 /// Stereo analog BBD delay processor.
+#[cfg(feature = "alloc")]
 pub struct BbdDelay {
     buf_l: Box<[f32]>,
     buf_r: Box<[f32]>,
@@ -118,6 +137,7 @@ pub struct BbdDelay {
     tail_energy: f32,
 }
 
+#[cfg(feature = "alloc")]
 impl BbdDelay {
     pub fn new(sample_rate: f32, params: &BbdParams) -> Self {
         let sr = sample_rate.max(8_000.0);
@@ -217,13 +237,7 @@ impl BbdDelay {
 
     #[inline]
     fn read_interp(buf: &[f32], write_idx: usize, delay_samples: f32) -> f32 {
-        let d = delay_samples.clamp(1.0, (buf.len() - 2) as f32);
-        let d_int = d as usize;
-        let frac = d - d_int as f32;
-        let mask = buf.len() - 1;
-        let i0 = write_idx.wrapping_sub(d_int) & mask;
-        let i1 = i0.wrapping_sub(1) & mask;
-        buf[i0] + frac * (buf[i1] - buf[i0])
+        read_interp(buf, write_idx, delay_samples)
     }
 
     /// Processes one stereo sample through the BBD delay.
@@ -330,7 +344,7 @@ impl BbdDelay {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
 

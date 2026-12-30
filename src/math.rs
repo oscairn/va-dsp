@@ -66,12 +66,24 @@ pub fn one_pole(hz: f64, sr: f64) -> f32 {
 /// Piecewise-linear interpolation between knots `(xs, ys)`, clamped at the ends.
 #[inline]
 pub fn interpolate(xs: &[f32], ys: &[f32], x: f32) -> f32 {
-    if x <= xs[0] {
+    let n = xs.len().min(ys.len());
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 || !x.is_finite() || x <= xs[0] {
         return ys[0];
     }
-    match xs.iter().position(|&k| x <= k) {
-        Some(i) => ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1]),
-        None => ys[ys.len() - 1],
+    match xs[..n].iter().position(|&k| x <= k) {
+        Some(0) => ys[0],
+        Some(i) => {
+            let dx = xs[i] - xs[i - 1];
+            if dx.abs() <= f32::EPSILON {
+                ys[i - 1]
+            } else {
+                ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / dx
+            }
+        }
+        None => ys[n - 1],
     }
 }
 
@@ -89,5 +101,14 @@ mod tests {
         assert_eq!(interpolate(&xs, &ys, 5.0), 0.5);
         assert_eq!(interpolate(&xs, &ys, 15.0), 2.0);
         assert_eq!(interpolate(&xs, &ys, 99.0), 3.0);
+    }
+
+    #[test]
+    fn interpolate_handles_degenerate_slices_and_duplicate_knots() {
+        assert_eq!(interpolate(&[], &[], 1.0), 0.0);
+        assert_eq!(interpolate(&[0.0, 1.0], &[], 0.5), 0.0);
+        assert_eq!(interpolate(&[0.0, 1.0, 2.0], &[10.0, 20.0], 1.5), 20.0);
+        let y = interpolate(&[0.0, 5.0, 5.0, 10.0], &[0.0, 1.0, 2.0, 4.0], 5.0);
+        assert!(y.is_finite(), "duplicate knot produced non-finite {y}");
     }
 }

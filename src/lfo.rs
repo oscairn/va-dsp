@@ -69,8 +69,13 @@ impl Lfo {
     pub fn new(sample_rate: f32, seed: u32) -> Self {
         let mut rng = Rng::new(seed);
         let held = rng.next_f32();
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(1.0)
+        } else {
+            48_000.0
+        };
         Self {
-            sr: sample_rate,
+            sr,
             phase: 0.0,
             wave: LfoWave::Triangle,
             rng,
@@ -82,7 +87,11 @@ impl Lfo {
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
-        self.sr = sample_rate;
+        self.sr = if sample_rate.is_finite() {
+            sample_rate.max(1.0)
+        } else {
+            48_000.0
+        };
     }
 
     pub fn set_wave(&mut self, wave: LfoWave) {
@@ -91,13 +100,16 @@ impl Lfo {
 
     /// Sets delay and fade-in times in seconds.
     pub fn set_delay_fade(&mut self, delay_s: f32, fade_s: f32) {
-        self.delay_frames = (delay_s.max(0.0)) * self.sr;
+        let delay_s = if delay_s.is_finite() { delay_s.max(0.0) } else { 0.0 };
+        let fade_s = if fade_s.is_finite() { fade_s.max(0.0) } else { 0.0 };
+        self.delay_frames = delay_s * self.sr;
         self.fade_rate = if fade_s > 1e-6 { 1.0 / (fade_s * self.sr) } else { 1e30 };
     }
 
     /// Resets phase and delay/fade-in timer (for key-on reset).
     pub fn reset(&mut self, phase0: f32) {
-        self.phase = phase0 - crate::simd::lane0(vfloor(splat(phase0)));
+        let p = phase0 - crate::simd::lane0(vfloor(splat(phase0)));
+        self.phase = if (0.0..1.0).contains(&p) { p } else { 0.0 };
         self.age_frames = 0.0;
         self.held = self.rng.next_f32();
     }
@@ -108,9 +120,17 @@ impl Lfo {
     pub fn advance(&mut self, rate_hz: f32, frames: usize) -> f32 {
         let n = frames as f32;
         self.age_frames += n;
-        self.phase += (rate_hz / self.sr).max(0.0) * n;
-        if self.phase >= 1.0 {
-            self.phase -= crate::simd::lane0(vfloor(splat(self.phase)));
+        let inc = if rate_hz.is_finite() {
+            (rate_hz / self.sr).max(0.0) * n
+        } else {
+            0.0
+        };
+        self.phase += inc;
+        if !self.phase.is_finite() {
+            self.phase = 0.0;
+        } else if self.phase >= 1.0 {
+            let p = self.phase - crate::simd::lane0(vfloor(splat(self.phase)));
+            self.phase = if (0.0..1.0).contains(&p) { p } else { 0.0 };
             if self.wave == LfoWave::SampleAndHold {
                 self.held = self.rng.next_f32();
             }
@@ -172,5 +192,12 @@ mod tests {
                 assert!((-1.001..=1.001).contains(&y), "{wave:?}: {y}");
             }
         }
+        // Zero/NaN sample rates and non-finite resets/rates must never poison phase.
+        let mut lfo = Lfo::new(0.0, 1);
+        lfo.reset(f32::NAN);
+        assert!(lfo.advance(f32::NAN, 16).is_finite());
+        assert!(lfo.advance(f32::INFINITY, 16).is_finite());
+        lfo.set_sample_rate(48_000.0);
+        assert!(lfo.advance(5.0, 16).is_finite());
     }
 }

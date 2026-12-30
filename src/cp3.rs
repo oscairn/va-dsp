@@ -80,11 +80,25 @@ impl Cp3Mixer {
     /// Processes one sample with input drive `drive` (`<= 0` bypasses) and asymmetric parameters.
     #[inline]
     pub fn tick(&mut self, x: f32, drive: f32, params: Cp3Params) -> f32 {
-        if drive <= 0.0 {
+        let x = if x.is_finite() { x } else { 0.0 };
+        if !drive.is_finite() || drive <= 0.0 {
             return x;
         }
-        let kp = params.asym_pos.max(0.1);
-        let kn = params.asym_neg.max(0.1);
+        let kp = if params.asym_pos.is_finite() {
+            params.asym_pos.clamp(0.1, 16.0)
+        } else {
+            0.80
+        };
+        let kn = if params.asym_neg.is_finite() {
+            params.asym_neg.clamp(0.1, 16.0)
+        } else {
+            1.30
+        };
+        let makeup = if params.makeup_slope.is_finite() {
+            params.makeup_slope.clamp(0.0, 1.0)
+        } else {
+            0.48
+        };
         let z = (x * drive).clamp(-24.0, 24.0);
         let f_cur = Self::antideriv(z, kp, kn);
         let dz = z - self.z_prev;
@@ -107,7 +121,7 @@ impl Cp3Mixer {
         let norm = if drive <= 1.0 {
             drive.max(0.1)
         } else {
-            1.0 + (drive - 1.0) * params.makeup_slope.clamp(0.0, 1.0)
+            1.0 + (drive - 1.0) * makeup
         };
         ac / norm
     }
@@ -127,6 +141,16 @@ mod tests {
             let y = m.tick(10.0, 6.0, p);
             assert!(y.is_finite() && y.abs() < 2.5, "y={y}");
         }
+        // Non-finite inputs/params must never poison internal state.
+        let bad_p = Cp3Params {
+            asym_pos: f32::NAN,
+            asym_neg: f32::INFINITY,
+            makeup_slope: f32::NAN,
+        };
+        assert!(m.tick(f32::NAN, 2.0, bad_p).is_finite());
+        assert!(m.tick(0.5, f32::NAN, p).is_finite());
+        assert!(m.tick(0.5, f32::INFINITY, p).is_finite());
+        assert!(m.tick(0.5, 2.0, p).is_finite());
     }
 
     #[test]

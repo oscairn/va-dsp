@@ -65,12 +65,12 @@ impl FilterSaturator {
     pub fn new(sample_rate: f64) -> Self {
         Self {
             dc: 0.0,
-            k: one_pole(5.0, sample_rate),
+            k: one_pole(5.0, sample_rate.max(1.0)),
         }
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f64) {
-        self.k = one_pole(5.0, sample_rate);
+        self.k = one_pole(5.0, sample_rate.max(1.0));
     }
 
     pub fn reset(&mut self) {
@@ -80,11 +80,16 @@ impl FilterSaturator {
     /// Processes one sample with input drive scale `gi` (`<= 0` bypasses).
     #[inline]
     pub fn tick(&mut self, x: f32, gi: f32) -> f32 {
-        if gi <= 0.0 {
+        let x = if x.is_finite() { x } else { 0.0 };
+        if !gi.is_finite() || gi <= 0.0 {
             return x;
         }
         let z = gi * x;
-        let s = z / crate::math::F32::sqrt_(1.0 + z * z);
+        let s = if z.is_finite() {
+            z / crate::math::F32::sqrt_(1.0 + z * z)
+        } else {
+            z.signum()
+        };
         let e = 0.25 * s * s;
         self.dc += self.k * (e - self.dc);
         (s + (e - self.dc)) / gi
@@ -102,12 +107,12 @@ impl AmpSaturator {
     pub fn new(sample_rate: f64) -> Self {
         Self {
             dc: 0.0,
-            k: one_pole(5.0, sample_rate),
+            k: one_pole(5.0, sample_rate.max(1.0)),
         }
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f64) {
-        self.k = one_pole(5.0, sample_rate);
+        self.k = one_pole(5.0, sample_rate.max(1.0));
     }
 
     pub fn reset(&mut self) {
@@ -117,7 +122,8 @@ impl AmpSaturator {
     /// Processes one sample with drive scale `gi` (`<= 0` bypasses).
     #[inline]
     pub fn tick(&mut self, x: f32, gi: f32) -> f32 {
-        if gi <= 0.0 {
+        let x = if x.is_finite() { x } else { 0.0 };
+        if !gi.is_finite() || gi <= 0.0 {
             return x;
         }
         const AL: f32 = 0.116133;
@@ -174,5 +180,11 @@ mod tests {
             assert!(y1.is_finite() && y1.abs() < 1.5);
             assert!(y2.is_finite() && y2.abs() < 1.5);
         }
+        assert!(fs.tick(f32::NAN, 2.0).is_finite());
+        assert!(fs.tick(0.5, f32::NAN).is_finite());
+        assert!(asat.tick(f32::NAN, 2.0).is_finite());
+        assert!(asat.tick(0.5, f32::NAN).is_finite());
+        assert!(fs.tick(0.5, 2.0).is_finite());
+        assert!(asat.tick(0.5, 2.0).is_finite());
     }
 }

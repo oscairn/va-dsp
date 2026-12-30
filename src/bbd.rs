@@ -74,15 +74,27 @@ impl BbdParams {
     }
 }
 
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn sanitize(x: f32, fallback: f32) -> f32 {
+    if x.is_finite() {
+        x
+    } else {
+        fallback
+    }
+}
+
 /// Delay line length per channel: the power of two that holds the longest delay and its wobble at `sr`.
 #[cfg(feature = "alloc")]
 fn buf_len(sr: f32, params: &BbdParams) -> usize {
-    let mod_max = if params.mod_depth_ms > 0.0 {
-        params.mod_depth_ms + params.jitter_depth_ms
-    } else {
-        0.0
-    };
-    (((params.max_ms + mod_max) * 0.001 * sr) as usize + 4).next_power_of_two()
+    let sr = sanitize(sr, 48_000.0).clamp(8_000.0, 384_000.0);
+    let max_ms = sanitize(params.max_ms, 680.0).clamp(1.0, 4_000.0);
+    let mod_depth = sanitize(params.mod_depth_ms, 0.0).clamp(0.0, 50.0);
+    let jitter_depth = sanitize(params.jitter_depth_ms, 0.0).clamp(0.0, 50.0);
+    let mod_max = if mod_depth > 0.0 { mod_depth + jitter_depth } else { 0.0 };
+    (((max_ms + mod_max) * 0.001 * sr) as usize + 4)
+        .max(32)
+        .next_power_of_two()
 }
 
 /// Fast monotonic 1-pole LP coefficient `x / (1 + x)` where `x = 2*pi*fc/sr` (zero `exp` per sample).
@@ -95,7 +107,10 @@ pub(crate) fn fast_lp_k(fc_hz: f32, inv_sr: f32) -> f32 {
 /// Asymmetric BBD compander soft saturation (zero at `0.0`, smooth warm compression with subtle even harmonics).
 #[inline(always)]
 pub(crate) fn compander_sat(x: f32, sat: f32, inv_sat: f32, asym: f32) -> f32 {
-    let u = x * sat;
+    if !x.is_finite() {
+        return if x.is_nan() { 0.0 } else { x.signum() * inv_sat };
+    }
+    let u = (x * sat).clamp(-1e4, 1e4);
     let shaped = tanh_approx(u + asym * u * u / (1.0 + u.abs()));
     shaped * inv_sat
 }
@@ -140,7 +155,7 @@ pub struct BbdDelay {
 #[cfg(feature = "alloc")]
 impl BbdDelay {
     pub fn new(sample_rate: f32, params: &BbdParams) -> Self {
-        let sr = sample_rate.max(8_000.0);
+        let sr = sanitize(sample_rate, 48_000.0).clamp(8_000.0, 384_000.0);
         let mut wobble_l = Lfo::new(sr, 0xBBD1_0001);
         let mut wobble_r = Lfo::new(sr, 0xBBD2_0002);
         wobble_l.set_wave(LfoWave::Sine);
@@ -195,9 +210,9 @@ impl BbdDelay {
 
     /// May allocate: not for the audio thread.
     pub fn set_sample_rate(&mut self, sample_rate: f32, params: &BbdParams) {
-        self.sr = sample_rate.max(8_000.0);
+        self.sr = sanitize(sample_rate, 48_000.0).clamp(8_000.0, 384_000.0);
         self.inv_sr = 1.0 / self.sr;
-        self.hpf_k = one_pole(f64::from(params.hpf_hz), f64::from(self.sr));
+        self.hpf_k = one_pole(f64::from(sanitize(params.hpf_hz, 75.0).max(1.0)), f64::from(self.sr));
         self.time_slew = one_pole(12.0, f64::from(self.sr));
         self.wobble_l.set_sample_rate(self.sr);
         self.wobble_r.set_sample_rate(self.sr);
@@ -209,7 +224,7 @@ impl BbdDelay {
     /// May allocate: not for the audio thread.
     pub fn update_params(&mut self, params: &BbdParams) {
         self.fit(params);
-        self.hpf_k = one_pole(f64::from(params.hpf_hz), f64::from(self.sr));
+        self.hpf_k = one_pole(f64::from(sanitize(params.hpf_hz, 75.0).max(1.0)), f64::from(self.sr));
     }
 
     pub fn reset(&mut self) {
@@ -254,11 +269,15 @@ impl BbdDelay {
         ping_pong: bool,
         params: &BbdParams,
     ) -> (f32, f32) {
-        let base_ms = time_ms.clamp(params.min_ms, params.max_ms);
-        let sp = spacing.clamp(-0.5, 0.5);
+        let min_ms = sanitize(params.min_ms, 15.0).max(0.5);
+        let max_ms = sanitize(params.max_ms, 680.0).max(min_ms);
+        let base_ms = sanitize(time_ms, min_ms).clamp(min_ms, max_ms);
+        let sp = sanitize(spacing, 0.0).clamp(-0.5, 0.5);
         let (l_ms, r_ms) = (base_ms * (1.0 - sp), base_ms * (1.0 + sp));
+        let in_l = sanitize(in_l, 0.0);
+        let in_r = sanitize(in_r, 0.0);
         let (wet_l, wet_r) = self.tick_wet([in_l, in_r], [l_ms, r_ms], [feedback; 2], ping_pong, params);
-        let m = mix.clamp(0.0, 1.0);
+        let m = sanitize(mix, 0.0).clamp(0.0, 1.0);
         let dry = 1.0 - m;
         (in_l * dry + wet_l * m, in_r * dry + wet_r * m)
     }
@@ -273,8 +292,12 @@ impl BbdDelay {
         ping_pong: bool,
         params: &BbdParams,
     ) -> (f32, f32) {
-        let l_ms = l_ms.clamp(params.min_ms, params.max_ms);
-        let r_ms = r_ms.clamp(params.min_ms, params.max_ms);
+        let in_l = sanitize(in_l, 0.0);
+        let in_r = sanitize(in_r, 0.0);
+        let min_ms = sanitize(params.min_ms, 15.0).max(0.5);
+        let max_ms = sanitize(params.max_ms, 680.0).max(min_ms);
+        let l_ms = sanitize(l_ms, min_ms).clamp(min_ms, max_ms);
+        let r_ms = sanitize(r_ms, min_ms).clamp(min_ms, max_ms);
 
         let max_s = (self.buf_l.len() - 4) as f32;
         let target_l = (l_ms * 0.001 * self.sr).clamp(2.0, max_s);
@@ -283,23 +306,28 @@ impl BbdDelay {
         self.smooth_time_l += self.time_slew * (target_l - self.smooth_time_l);
         self.smooth_time_r += self.time_slew * (target_r - self.smooth_time_r);
 
-        let wob_samples = params.mod_depth_ms * 0.001 * self.sr;
-        let jit_samples = if params.mod_depth_ms > 0.0 {
-            params.jitter_depth_ms * 0.001 * self.sr
+        let mod_depth = sanitize(params.mod_depth_ms, 0.0).clamp(0.0, 50.0);
+        let jitter_depth = sanitize(params.jitter_depth_ms, 0.0).clamp(0.0, 50.0);
+        let mod_rate = sanitize(params.mod_rate_hz, 0.42).clamp(0.0, 20.0);
+        let wob_samples = mod_depth * 0.001 * self.sr;
+        let jit_samples = if mod_depth > 0.0 {
+            jitter_depth * 0.001 * self.sr
         } else {
             0.0
         };
-        let mod_l = self.wobble_l.tick(params.mod_rate_hz) * wob_samples + self.jitter_l.tick(1.17) * jit_samples;
-        let mod_r =
-            self.wobble_r.tick(params.mod_rate_hz * 1.07) * wob_samples + self.jitter_r.tick(1.31) * jit_samples;
+        let mod_l = self.wobble_l.tick(mod_rate) * wob_samples + self.jitter_l.tick(1.17) * jit_samples;
+        let mod_r = self.wobble_r.tick(mod_rate * 1.07) * wob_samples + self.jitter_r.tick(1.31) * jit_samples;
 
         let raw_l = Self::read_interp(&self.buf_l, self.write_idx, self.smooth_time_l + mod_l);
         let raw_r = Self::read_interp(&self.buf_r, self.write_idx, self.smooth_time_r + mod_r);
 
-        let smooth_ms_l = (self.smooth_time_l * self.inv_sr * 1_000.0).max(params.min_ms);
-        let smooth_ms_r = (self.smooth_time_r * self.inv_sr * 1_000.0).max(params.min_ms);
-        let fc_l = (params.clock_bw_hz_ms / smooth_ms_l).clamp(params.lpf_min_hz, params.lpf_max_hz);
-        let fc_r = (params.clock_bw_hz_ms / smooth_ms_r).clamp(params.lpf_min_hz, params.lpf_max_hz);
+        let lpf_min = sanitize(params.lpf_min_hz, 1_250.0).clamp(50.0, 0.45 * self.sr);
+        let lpf_max = sanitize(params.lpf_max_hz, 7_200.0).clamp(lpf_min, 0.45 * self.sr);
+        let bw = sanitize(params.clock_bw_hz_ms, 920_000.0).max(0.0);
+        let smooth_ms_l = (self.smooth_time_l * self.inv_sr * 1_000.0).max(min_ms);
+        let smooth_ms_r = (self.smooth_time_r * self.inv_sr * 1_000.0).max(min_ms);
+        let fc_l = (bw / smooth_ms_l).clamp(lpf_min, lpf_max);
+        let fc_r = (bw / smooth_ms_r).clamp(lpf_min, lpf_max);
         let k_l = fast_lp_k(fc_l, self.inv_sr);
         let k_r = fast_lp_k(fc_r, self.inv_sr);
 
@@ -310,17 +338,17 @@ impl BbdDelay {
         let lp1_r = self.lp1_r.tick_lp(raw_r, k_r);
         let lp2_r = self.lp2_r.tick_lp(lp1_r, k2_r);
 
-        let damp1 = params.first_echo_damp.clamp(0.0, 0.85);
+        let damp1 = sanitize(params.first_echo_damp, 0.35).clamp(0.0, 0.85);
         let wet_l = raw_l * (1.0 - damp1) + lp1_l * damp1;
         let wet_r = raw_r * (1.0 - damp1) + lp1_r * damp1;
 
         let fb_sig_l = self.hp_l.tick_hp(lp2_l, self.hpf_k);
         let fb_sig_r = self.hp_r.tick_hp(lp2_r, self.hpf_k);
 
-        let [fb_l, fb_r] = feedback.map(|f| f.clamp(0.0, 0.98));
-        let sat = params.feedback_sat.max(0.1);
+        let [fb_l, fb_r] = feedback.map(|f| sanitize(f, 0.0).clamp(0.0, 0.98));
+        let sat = sanitize(params.feedback_sat, 1.35).clamp(0.1, 16.0);
         let inv_sat = 1.0 / sat;
-        let asym = params.compander_asym.clamp(0.0, 0.4);
+        let asym = sanitize(params.compander_asym, 0.14).clamp(0.0, 0.4);
 
         let (write_l, write_r) = if ping_pong {
             let mono_in = 0.5 * (in_l + in_r);
@@ -448,5 +476,38 @@ mod tests {
             short_hf > long_hf * 2.5,
             "60 ms BBD ({short_hf}) should preserve much more 4 kHz energy than 520 ms ({long_hf})"
         );
+    }
+
+    #[test]
+    fn bbd_survives_degenerate_params_rates_and_non_finite_inputs() {
+        let tiny = BbdParams {
+            min_ms: 50.0,
+            max_ms: 0.0, // smaller than min_ms and too tiny for 16-sample init without floor
+            lpf_min_hz: 8_000.0,
+            lpf_max_hz: 1_000.0,
+            mod_depth_ms: 0.0,
+            ..BbdParams::default()
+        };
+        let mut d = BbdDelay::new(8_000.0, &tiny);
+        let (l, r) = d.tick(
+            f32::NAN,
+            f32::INFINITY,
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
+            false,
+            &tiny,
+        );
+        assert!(l.is_finite() && r.is_finite());
+
+        // Subsequent normal audio must remain finite (no poisoned state).
+        let p = BbdParams::default();
+        d.set_sample_rate(48_000.0, &p);
+        for _ in 0..256 {
+            let (l, r) = d.tick(0.25, -0.25, 40.0, 0.0, 0.5, 0.5, false, &p);
+            assert!(l.is_finite() && r.is_finite(), "poisoned: ({l}, {r})");
+        }
+        assert!(compander_sat(f32::INFINITY, 1.35, 1.0 / 1.35, 0.14).is_finite());
     }
 }

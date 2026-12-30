@@ -103,7 +103,10 @@ impl Adsr {
         self.decay_k = step_coef(-inv_sr * LN2_INV / d_tau);
         self.release_k = step_coef(-inv_sr * LN2_INV / r_tau);
         self.sustain_k = step_coef(-inv_sr * LN2_INV / SUSTAIN_TAU);
-        self.sustain = sustain.clamp(0.0, 1.0);
+        #[allow(clippy::manual_clamp)]
+        {
+            self.sustain = sustain.max(0.0).min(1.0);
+        }
     }
 
     /// Triggers note-on (analog retrigger from current level, preventing clicks).
@@ -215,6 +218,12 @@ mod tests {
         }
         assert_eq!(env.stage(), EnvStage::Idle);
         assert_eq!(env.level(), 0.0);
+        env.set_params(f32::NAN, f32::NAN, f32::NAN, f32::NAN);
+        env.gate_on();
+        for _ in 0..256 {
+            let y = env.tick();
+            assert!(y.is_finite() && (0.0..=1.0).contains(&y), "y={y}");
+        }
     }
 
     #[test]
